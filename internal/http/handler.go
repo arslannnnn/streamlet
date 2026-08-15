@@ -23,7 +23,10 @@ func NewHandler(b *broker.Broker) *Handler {
 }
 
 // ServeHTTP обрабатывает входящие HTTP-запросы
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) { // w - ответ клиенту , r - входящий http запрос
+func (h *Handler) ServeHTTP(
+	w http.ResponseWriter, // ответ клиенту
+	r *http.Request, // входящий http запрос
+) {
 	path := r.URL.Path
 
 	// post /queues - создание новой очереди
@@ -53,13 +56,13 @@ func (h *Handler) handleCreateQueue(w http.ResponseWriter, r *http.Request) {
 
 	// декодер для чтения json из тела запроса
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid json", http.StatusBadRequest) // если json кривой
+		writeError(w, http.StatusBadRequest, "invalid json") // если json кривой
 		return
 	}
 
 	// ошибка при отсутствии имени
 	if req.Name == "" {
-		http.Error(w, "name required", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "name required")
 		return
 	}
 
@@ -67,12 +70,15 @@ func (h *Handler) handleCreateQueue(w http.ResponseWriter, r *http.Request) {
 	err := h.broker.CreateQueue(req.Name)
 	if err != nil {
 		// ошибка если очередь уже существует
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	// ок - 201 Created
-	w.WriteHeader(http.StatusCreated)
+	// 201 Created & информация об очереди
+	writeJSON(w, http.StatusCreated, map[string]string{
+		"message": "queue created",
+		"name":    req.Name,
+	})
 }
 
 func (h *Handler) handleQueueAction(w http.ResponseWriter, r *http.Request) {
@@ -117,92 +123,89 @@ type PublishRequest struct {
 	Body string `json:"body"` // текст сообщения
 }
 
-func (h *Handler) handlePublish(
-	w http.ResponseWriter, // объект для отправки http ответа
-	r *http.Request, //  входящий http запрос
-	q *queue.Queue, // очередь
-) {
-	var req PublishRequest
+func (h *Handler) handlePublish(w http.ResponseWriter, r *http.Request, q *queue.Queue) {
+	var req PublishRequest // декод json клиента
 
+	// чтение json из тела http запроса
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid json", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 
+	// модель сообщения для Queue
 	msg := &models.Message{
-		ID:        generateID(),
+		ID:        generateID(),     // uuid сообщения
 		Body:      []byte(req.Body), // из string в []byte
-		CreatedAt: time.Now(),
+		CreatedAt: time.Now(),       // время публикации
 	}
 
 	q.Publish(msg)
 
-	w.WriteHeader(http.StatusAccepted)
+	// 202 Accepted & id
+	writeJSON(w, http.StatusAccepted, map[string]string{
+		"message":    "message published",
+		"message_id": msg.ID,
+	})
 }
 
 // handleConsume выдает сообщение из очереди
-func (h *Handler) handleConsume(w http.ResponseWriter, r *http.Request, q *queue.Queue) {
+func (h *Handler) handleConsume(w http.ResponseWriter, _ *http.Request, q *queue.Queue) {
+
+	// Consume забирает соо из ready в inFlight на 10 sec
 	msg, deliveryID := q.Consume("http-consumer", 10*time.Second)
 
+	// nil == получить соо не удалось
 	if msg == nil {
-		http.Error(w, "no message", http.StatusNoContent)
+		writeError(w, http.StatusNoContent, "no message")
 		return
 	}
 
 	// ответ
-	resp := map[string]string{
-		"message":     string(msg.Body), // из []byte в string
+	writeJSON(w, http.StatusOK, map[string]string{
+		"message":     string(msg.Body),
 		"delivery_id": deliveryID,
-	}
-
-	json.NewEncoder(w).Encode(resp) // запись json в ответ
+	})
 }
 
 // структура для чтения json запроса и подтверждения сообщения
-type ackRequest struct {
-	DeliveryID string `json:"delivery_id"` // id доставки, которую нужно подтвердить
+type AckRequest struct {
+	DeliveryID string `json:"delivery_id"` // id доставки соо, которую нужно подтвердить
 }
 
 // handleAck подтверждает что consumer успешно обработал сообщение
 func (h *Handler) handleAck(w http.ResponseWriter, r *http.Request, q *queue.Queue) {
-	var req ackRequest // сюда распарсим json из тела запроса
+	var req AckRequest // сюда распарсим json из тела запроса
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid json", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 
-	// проверка что delivery_id передан
+	// пустой delivery_id - некорректный запрос
 	if req.DeliveryID == "" {
-		http.Error(w, "delivery_id required", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "delivery_id required")
 		return
 	}
 
-	// подтверждение прошло успешно
-	ok := q.Ack(req.DeliveryID)
-
-	// такого delivery_id нет
-	if !ok {
-		http.Error(w, "invalid delivery_id", http.StatusBadRequest)
+	// если такого delivery_id нет
+	if ok := q.Ack(req.DeliveryID); !ok {
+		writeError(w, http.StatusBadRequest, "invalid delivery_id")
 		return
 	}
 
-	// подтверждение принято
-	w.WriteHeader(http.StatusOK)
+	// подтверждение успешно принято
+	writeJSON(w, http.StatusOK, map[string]string{
+		"message": "message acknowledged",
+	})
 }
 
 // handleStats возвращает текущую статистику очереди
-func (h *Handler) handleStats(w http.ResponseWriter, r *http.Request, q *queue.Queue) {
+func (h *Handler) handleStats(w http.ResponseWriter, _ *http.Request, q *queue.Queue) {
 
-	// добавление http заголовка
-	w.Header().Set("Content-Type", "application/json")
-
+	// текущее состояние очереди
 	stats := q.Stats()
 
-	if err := json.NewEncoder(w).Encode(stats); err != nil {
-		http.Error(w, "failed to encode response", http.StatusInternalServerError)
-		return
-	}
+	writeJSON(w, http.StatusOK, stats)
 }
 
 // генерация уникального id
