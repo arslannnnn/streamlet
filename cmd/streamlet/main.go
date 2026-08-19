@@ -9,12 +9,13 @@ import (
 )
 
 func main() {
-	b := broker.NewBroker()              // брокер - хранит все очереди в памяти
-	handler := httpHandler.NewHandler(b) // хендлер - принимает запросы и вызывает брокера
+	b := broker.NewBroker()                                 // брокер - хранит все очереди в памяти
+	handler := httpHandler.NewHandler(b)                    // хендлер - принимает запросы и вызывает брокера
+	loggedHandler := httpHandler.LoggingMiddleware(handler) // оборачиваем хендлер для логирования запросов
 	log.Println("streamlet broker started")
 
 	// запуск сервера
-	if err := http.ListenAndServe(":8080", handler); err != nil {
+	if err := http.ListenAndServe(":8080", loggedHandler); err != nil {
 		log.Fatal(err)
 	}
 }
